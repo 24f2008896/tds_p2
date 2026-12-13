@@ -1,0 +1,16 @@
+[Unit]
+Description=TDS P2 Telegram agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/tg-agent
+ExecStart=/home/ubuntu/tg-agent/.venv/bin/python agent.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/ubuntu/tg-agent/logs/run.out
+StandardError=append:/home/ubuntu/tg-agent/logs/run.out
+
+[Install]
+WantedBy=multi-user.target

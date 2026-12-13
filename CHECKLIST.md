@@ -1,0 +1,15 @@
+# Checklist (do in order)
+- [ ] `my.telegram.org` -> TG_API_ID/HASH; `aistudio.google.com` -> GEMINI_API_KEY
+- [ ] `cp .env.example .env` filled, `git status` shows NO .env/secrets
+- [ ] `python setup.py` login, `secrets/tg.session` exists
+- [ ] `/start` to @tdsiitmbot yourself
+- [ ] `tests/test_guard.py` ALL PASSED
+- [ ] `tests/test_approvals.py` ALL PASSED
+- [ ] `tests/test_github.py` ALL PASSED
+- [ ] `tests/security_audit.py --no-claude` all pass
+- [ ] laptop `python agent.py` + `/test_agent` -> Correct
+- [ ] `logs/trail.log` shows TASK START/END, SENT BOT
+- [ ] server VM up, bubblewrap fixed, timezone Asia/Kolkata, .env+secrets scp'd
+- [ ] `sudo systemctl enable --now tg-agent`, `server.sh status` = active, 1 process
+- [ ] laptop copy stopped, `!selftest` / `!alltests` from status group pass
+- [ ] `/notifications on`, close laptop 10 min -> still replies
