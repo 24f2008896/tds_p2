@@ -114,13 +114,151 @@ me = None
 bot_entity = None
 group_entity = None
 status_entity = None
-state = {"paused": False, "busy": False, "current": None, "done": 0, "job": None}
+# Safe default: the agent observes but does not submit anything until the
+# owner explicitly arms it with !agent_on in the private status chat. This
+# state intentionally resets on every process restart.
+state = {
+    "armed": False,
+    "paused": False,
+    "busy": False,
+    "current": None,
+    "done": 0,
+    "job": None,
+}
 inbox: asyncio.Queue = asyncio.Queue()
 approvals: dict[int, dict] = {}
 current_task_dir = {"path": WORK}
 # Per-task navigation evidence. Reset before each task.
 _GAME_FLOW = {"games_clicked": False, "question_opened": False}
 _SEEN_BOT_MESSAGES: dict[int, str] = {}
+# The existing Railway volume is mounted at /app/secrets. Keep the small task
+# deduplication ledger beside (not inside or modifying) the Telethon session.
+TASK_LEDGER = os.path.join(SECRETS, "handled-task-keys.json")
+
+
+def _load_task_ledger() -> list[str]:
+    try:
+        with open(TASK_LEDGER, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, list):
+            return [str(item) for item in raw if isinstance(item, str)][-1000:]
+    except (OSError, ValueError, TypeError):
+        pass
+    return []
+
+
+_HANDLED_TASK_ORDER = _load_task_ledger()
+_HANDLED_TASK_KEYS = set(_HANDLED_TASK_ORDER)
+
+
+def _remember_task(key: str) -> None:
+    """Persist a submitted task key so message edits/restarts do not resubmit it."""
+    if not key or key in _HANDLED_TASK_KEYS:
+        return
+    _HANDLED_TASK_KEYS.add(key)
+    _HANDLED_TASK_ORDER.append(key)
+    while len(_HANDLED_TASK_ORDER) > 1000:
+        old = _HANDLED_TASK_ORDER.pop(0)
+        _HANDLED_TASK_KEYS.discard(old)
+    temp = TASK_LEDGER + ".tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(_HANDLED_TASK_ORDER, f, ensure_ascii=False)
+        os.replace(temp, TASK_LEDGER)
+    except OSError as exc:
+        trail("LEDGER ERR", str(exc)[:160])
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+
+
+def _task_key(task_text: str, msgs) -> str:
+    """Prefer the bot's stable answer slug; fall back to Telegram message IDs."""
+    m = re.search(r"(?i)/answer\s+([a-z0-9][a-z0-9_-]{1,80})", task_text)
+    if m:
+        return "answer:" + m.group(1).casefold()
+    ids = sorted(
+        str(getattr(item, "id", ""))
+        for item in msgs
+        if getattr(item, "id", None) is not None
+    )
+    if ids:
+        return "telegram:" + ",".join(ids)
+    import hashlib
+    normalized = re.sub(r"\s+", " ", task_text).strip().casefold()
+    return "text:" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _is_actionable_task(text: str) -> bool:
+    """Recognize a new bot task, not routine feedback or a manual answer result."""
+    value = (text or "").strip()
+    if not value:
+        return False
+    low = value.casefold()
+
+    # A bot's receipt/result after the owner has already answered is not a new
+    # task. Explicit placeholder submission syntax below can still identify a
+    # genuinely new prompt when several bot messages arrive together.
+    hard_feedback_markers = (
+        "guess recorded",
+        "the guesses have been submitted",
+        "you'll be awarded marks after the deadline",
+        "you will be awarded marks after the deadline",
+        "marks added",
+        "answer received",
+        "submission received",
+        "your answer was recorded",
+        "you have 0 changes left",
+        "i don't recognize that command",
+    )
+    # These can be quoted as historical context inside a *new* task prompt,
+    # so they are only disqualifying when no fresh submission template exists.
+    soft_feedback_markers = (
+        "your guess:",
+        "actual answer:",
+        "checkpoint guess frozen",
+    )
+    has_submission_template = bool(re.search(
+        r"(?i)(?:/answer\s+[a-z0-9][a-z0-9_-]{1,80}\s+(?:ANSWER|HASH)\b|/test_agent\s+HASH\b)",
+        value,
+    ))
+    if any(marker in low for marker in hard_feedback_markers):
+        return False
+    if any(marker in low for marker in soft_feedback_markers) and not has_submission_template:
+        return False
+
+    has_reply_instruction = "reply to this message" in low
+    has_deadline = bool(re.search(r"(?i)\bdeadline\s*:", value))
+    has_games_prerequisite = bool(re.search(
+        r"(?i)open\s+(?:a\s+)?question\s+from\s+games|games.{0,100}before\s+(?:sending|submitting)",
+        value,
+    ))
+    has_agent_task_cue = bool(re.search(
+        r"(?i)\bagent[, ]+(?:are you awake|awake)\b|\bnew task\b|🆕",
+        value,
+    ))
+    has_action_language = bool(re.search(
+        r"(?i)\b(?:create|write|compute|calculate|send|submit|reply|open|choose|select|enter|give)\b",
+        value,
+    ))
+
+    # Course task prompts normally include the command template with a slug
+    # and an answer placeholder. Requiring task context prevents an echoed
+    # command/result or an ordinary bot notification from triggering work.
+    if has_submission_template and (
+        has_reply_instruction or has_deadline or has_games_prerequisite
+        or has_agent_task_cue or has_action_language
+    ):
+        return True
+
+    # Support the split "Agent, are you awake?" announcement only when its
+    # accompanying message contains an explicit task action and a deadline /
+    # reply-to-submit instruction.
+    if has_agent_task_cue and has_action_language and (has_deadline or has_reply_instruction):
+        return True
+
+    return False
 
 # ---------- logging / helpers ----------
 
@@ -420,15 +558,38 @@ def _gh(method, path, body=None):
 try:
     from kit.compat import tool, ok, run_sandboxed, to_openai_tools
 except Exception:
-    # fallback if kit missing (tests need kit/compat, but keep import safe)
+    # Minimal compatible adapter for deployments where kit.compat is absent.
+    # Telegram tool calls still work; command execution remains fail-closed.
+    class _FallbackTool:
+        def __init__(self, name, description, input_schema, handler):
+            self.name = name
+            self.description = description
+            self.input_schema = input_schema
+            self.handler = handler
+
     def tool(name, description, input_schema):
         def wrap(fn):
-            type("T", (), {})()
-            fn.__tool_name__ = name
-            return fn
+            return _FallbackTool(name, description, input_schema, fn)
         return wrap
-    def ok(text): return {"content": [{"type": "text", "text": text}]}
-    async def run_sandboxed(cmd, workdir, timeout=300, hide=()): return "[sandbox unavailable]"
+
+    def ok(text):
+        return {"content": [{"type": "text", "text": str(text)}]}
+
+    def to_openai_tools(tools):
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": item.name,
+                    "description": item.description,
+                    "parameters": item.input_schema,
+                },
+            }
+            for item in tools
+        ]
+
+    async def run_sandboxed(cmd, workdir, timeout=300, hide=()):
+        raise RuntimeError("sandbox backend unavailable; refusing to execute commands unsandboxed")
 
 
 @tool("send_to_bot", "Send text to the course bot only", {"type": "object", "properties": {"text": {"type": "string"}, "reply_to": {"type": "integer"}}, "required": ["text"]})
@@ -443,11 +604,7 @@ async def t_send_to_bot(args):
         else:
             await client.send_message(bot_entity, text)
     except Exception as e:
-        # test fakes: client.send_message(entity, text)
-        try:
-            await client.send_message(bot_entity, text)
-        except Exception:
-            return ok(f"ERROR: {e}")
+        return ok(f"ERROR: Telegram send failed: {type(e).__name__}: {e}")
     trail("SENT BOT", text[:200])
     return ok("sent")
 
@@ -796,7 +953,18 @@ async def on_message(event):
         sender = await msg.get_sender()
         sid = getattr(sender, "id", None) or getattr(msg, "sender_id", None)
         bid = getattr(bot_entity, "id", None)
+        chat_id = getattr(event, "chat_id", None)
         if bid is None or sid != bid:
+            return
+        # Never treat group traffic as a new task notification. P2 group
+        # access is separately owner-approved through request_other_telegram_action.
+        if chat_id is not None and chat_id != bid:
+            return
+        # Do not even queue messages received before the owner arms the agent.
+        # This prevents messages from a manual interaction being replayed if
+        # the owner toggles !agent_on a few seconds later.
+        if not state.get("armed") or state.get("paused"):
+            trail("BOT IGNORE", "message received while disarmed/paused")
             return
         mid = getattr(msg, "id", None)
         raw = getattr(msg, "raw_text", "") or ""
@@ -820,41 +988,61 @@ async def on_owner_command(event):
     if not text.startswith("!"):
         return
     cmd = text.strip().split()[0].lower()
-    if cmd == "!stop":
+
+    async def reply(message: str):
+        try:
+            await event.reply(message)
+        except Exception:
+            pass
+
+    if cmd in ("!agent_on", "!arm"):
+        state["armed"] = True
+        state["paused"] = False
+        await reply("Agent armed. It will process only new task-style announcements from the configured bot. This setting resets when the process restarts; use !agent_off to disarm.")
+        trail("AGENT ARMED", "owner command")
+    elif cmd in ("!agent_off", "!disarm"):
+        state["armed"] = False
         job = state.get("job")
         if job and not job.done():
             job.cancel()
-            try:
-                await event.reply("stopped")
-            except Exception:
-                pass
+        await reply("Agent disarmed. Incoming bot messages will be ignored until !agent_on.")
+        trail("AGENT OFF", "owner command")
+    elif cmd == "!stop":
+        job = state.get("job")
+        if job and not job.done():
+            job.cancel()
+            await reply("stopped")
             trail("OWNER STOP", "")
-    elif cmd == "!status":
-        try:
-            await event.reply(f"busy={state['busy']} done={state['done']} current={state['current']}")
-        except Exception:
-            pass
+    elif cmd in ("!status", "!agent_status"):
+        await reply(
+            f"armed={state['armed']} paused={state['paused']} busy={state['busy']} "
+            f"done={state['done']} current={state['current']}"
+        )
     elif cmd == "!pause":
         state["paused"] = True
+        job = state.get("job")
+        if job and not job.done():
+            job.cancel()
+        await reply("Agent paused. Use !resume to continue (it must also be armed).")
+        trail("AGENT PAUSE", "owner command")
     elif cmd == "!resume":
         state["paused"] = False
+        await reply("Agent unpaused. It will work only if armed with !agent_on.")
+        trail("AGENT RESUME", "owner command")
     elif cmd == "!trail":
         try:
-            lines = open(TRAIL).read().splitlines()[-25:]
-            await event.reply("\n".join(lines)[-3000:])
+            lines = open(TRAIL, encoding="utf-8").read().splitlines()[-25:]
+            await reply("\n".join(lines)[-3000:])
         except Exception as e:
-            await event.reply(str(e))
+            await reply(str(e))
     elif cmd == "!shutdown":
         if "confirm" in text.lower() and state.get("shutdown_asked"):
             await power_off("owner confirmed")
         elif "confirm" in text.lower():
-            pass  # confirm without ask does nothing
+            pass
         else:
             state["shutdown_asked"] = True
-            try:
-                await event.reply("send !shutdown confirm to power off")
-            except Exception:
-                pass
+            await reply("send !shutdown confirm to power off")
 
 
 async def on_owner_response(event):
@@ -933,7 +1121,6 @@ async def _llm_solve(task_text: str, task_dir: str) -> str:
         return "AIPIPE_TOKEN missing"
 
     try:
-        from kit.compat import to_openai_tools
         oai_tools = to_openai_tools(TG_TOOLS)
     except Exception:
         oai_tools = []
@@ -1026,7 +1213,6 @@ async def _llm_solve(task_text: str, task_dir: str) -> str:
                 continue
 
             try:
-                from kit.compat import run_sandboxed
                 result = await run_sandboxed(
                     cmd,
                     task_dir,
@@ -1036,6 +1222,10 @@ async def _llm_solve(task_text: str, task_dir: str) -> str:
 
             except Exception as e:
                 fence_out += f"\n[EXECUTION FAILED: sandbox error: {e}]\n"
+
+        if "[EXECUTION BLOCKED:" in fence_out or "[EXECUTION FAILED:" in fence_out:
+            trail("SANDBOX BLOCK", fence_out[-300:])
+            return "TASK_BLOCKED: command execution was blocked or the sandbox is unavailable; no result was submitted"
 
         # Handle model tool calls.
         if message.tool_calls:
@@ -1155,6 +1345,38 @@ def _parse_hash_test_task(task_text: str):
     return exact_line
 
 
+def _format_required_answer(task_text: str, answer: str) -> str:
+    """Apply the bot's explicit /answer <slug> ANSWER syntax without guessing a slug."""
+    m = re.search(
+        r"(?i)/answer\s+([a-z0-9][a-z0-9_-]{1,80})\s+(ANSWER|HASH)\b",
+        task_text,
+    )
+    result = (answer or "").strip()
+    if not m:
+        return result
+
+    slug, placeholder = m.group(1), m.group(2).upper()
+    prefix = f"/answer {slug} "
+    if result.casefold().startswith(prefix.casefold()):
+        value = result[len(prefix):].strip()
+    elif result and not result.startswith("/") and "\n" not in result:
+        # A bare answer value is safe to wrap with the exact slug supplied by
+        # the bot. Do not add a prefix to explanatory prose or another command.
+        value = result
+    else:
+        raise ValueError(f"submission must use the bot's exact command prefix: /answer {slug} ANSWER")
+
+    if not value or value.startswith("/"):
+        raise ValueError("answer value is empty or contains an unexpected command")
+    if placeholder == "HASH" and not re.fullmatch(r"(?i)(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
+        raise ValueError("the bot requested a Git hash, but the answer is not a 40- or 64-character hexadecimal hash")
+    if placeholder == "ANSWER" and re.search(
+        r"(?i)whole number|only digits|using only digits|one number", task_text
+    ) and not re.fullmatch(r"\d+", value):
+        raise ValueError("the bot requested a whole number using digits only")
+    return prefix + value
+
+
 def _git_object_format(task_dir: str) -> str:
     """Read the nearest repository's object format; default Git format is SHA-1."""
     from pathlib import Path
@@ -1238,12 +1460,32 @@ async def _execute_hash_test(task_dir: str, exact_line: str) -> str:
 
 
 async def run_task(msgs):
-    texts = []
-    for m in msgs:
-        t = getattr(m, "raw_text", "") or str(m)
-        texts.append(t)
-    task_text = "\n\n---\n\n".join(texts).strip()
-    if not task_text:
+    texts = [getattr(m, "raw_text", "") or str(m) for m in msgs]
+    combined_text = "\n\n---\n\n".join(texts).strip()
+    if not combined_text:
+        return
+    if not state.get("armed") or state.get("paused"):
+        trail("TASK IGNORE", "agent is disarmed or paused")
+        return
+
+    # Prefer individual task-style messages. This keeps a receipt such as
+    # "Guess recorded" from being blended with a nearby later notification.
+    candidate_pairs = [
+        (m, t) for m, t in zip(msgs, texts) if _is_actionable_task(t)
+    ]
+    if candidate_pairs:
+        task_msgs = [m for m, _ in candidate_pairs]
+        task_text = "\n\n---\n\n".join(t for _, t in candidate_pairs).strip()
+    elif _is_actionable_task(combined_text):
+        task_msgs = list(msgs)
+        task_text = combined_text
+    else:
+        trail("TASK IGNORE", "message is not a new task announcement")
+        return
+
+    task_key = _task_key(task_text, task_msgs)
+    if task_key in _HANDLED_TASK_KEYS:
+        trail("TASK SKIP", f"already submitted {task_key}")
         return
 
     # Course bots sometimes send a title/score notification before the actual
@@ -1251,12 +1493,6 @@ async def run_task(msgs):
     if re.fullmatch(r"(?:🆕\s*)?Agent test\s*\(\s*\d+\s+marks?\s*\)\.?", task_text, re.I):
         trail("TASK SKIP", "standalone Agent test header")
         return
-
-    low = task_text.lower()
-    if any(k in low for k in ("marks added", "guess recorded", "checkpoint", "frozen", "/games")):
-        if "🆕" not in task_text and "answer" not in low and "reply" not in low:
-            trail("TASK SKIP", task_text[:120])
-            return
 
     task_dir = os.path.join(WORK, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
     os.makedirs(task_dir, exist_ok=True)
@@ -1283,8 +1519,9 @@ async def run_task(msgs):
         # The model is needed for Telegram Games navigation, but not for the
         # deterministic file/hash portion. Avoid an unnecessary provider call
         # for hash tasks that have no Games prerequisite.
-        needs_games = bool(hash_line is not None and re.search(
-            r"(?i)open\s+a\s+question\s+from\s+games", task_text
+        needs_games = bool(re.search(
+            r"(?i)open\s+(?:a\s+)?question\s+from\s+games|games.{0,100}before\s+(?:sending|submitting)",
+            task_text,
         ))
         if parse_error:
             pass
@@ -1296,6 +1533,8 @@ async def run_task(msgs):
                 )
             except asyncio.TimeoutError:
                 answer = "TIMEOUT: task exceeded configured task timeout"
+            if needs_games and not _GAME_FLOW.get("question_opened"):
+                answer = "TASK_BLOCKED: no verified question-opening action was observed in Games; not submitting"
         elif needs_games:
             try:
                 nav_result = await asyncio.wait_for(
@@ -1335,18 +1574,36 @@ async def run_task(msgs):
                 pass
             return
 
-        if "/answer" in task_text and not answer.strip().startswith("/answer"):
-            if not answer.strip().startswith("/"):
-                answer = f"/answer {answer.strip()}"
+        try:
+            answer = _format_required_answer(task_text, answer)
+        except ValueError as exc:
+            reason = f"TASK_BLOCKED: {exc}"
+            trail("TASK FAILED", reason[:300])
+            try:
+                await client.send_message(status_entity, f"Task not submitted\nQ: {task_text[:300]}\nReason: {reason}")
+            except Exception:
+                pass
+            return
 
         reply_to = None
-        for m in msgs:
-            if "reply to this" in (getattr(m, "raw_text", "") or "").lower():
+        for m in task_msgs:
+            if "reply to this message" in (getattr(m, "raw_text", "") or "").lower():
                 reply_to = getattr(m, "id", None)
-        if reply_to and not answer.strip().startswith("/answer"):
-            await t_send_to_bot.handler({"text": answer, "reply_to": reply_to})
-        else:
-            await t_send_to_bot.handler({"text": answer})
+        send_args = {"text": answer}
+        if reply_to:
+            send_args["reply_to"] = reply_to
+        send_result = await t_send_to_bot.handler(send_args)
+        send_text = ((send_result.get("content") or [{}])[0].get("text") or "")
+        if send_text.strip().casefold() != "sent":
+            reason = f"Telegram did not confirm the submission: {send_text[:400]}"
+            trail("TASK SEND FAIL", reason[:300])
+            try:
+                await client.send_message(status_entity, f"Task not submitted\nQ: {task_text[:300]}\nReason: {reason}")
+            except Exception:
+                pass
+            return
+
+        _remember_task(task_key)
         trail("TASK END", answer[:300])
         try:
             await client.send_message(status_entity, f"Task submitted\nQ: {task_text[:300]}\nA: {answer[:500]}")
@@ -1374,7 +1631,8 @@ async def worker():
         await asyncio.sleep(3)  # gather split messages
         while not inbox.empty():
             batch.append(inbox.get_nowait())
-        if state.get("paused"):
+        if not state.get("armed") or state.get("paused"):
+            trail("TASK IGNORE", "incoming bot message while disarmed/paused")
             continue
         state["job"] = asyncio.ensure_future(run_task(batch))
         try:
@@ -1431,19 +1689,21 @@ async def main():
         status_entity = r.updates.chats[0]
         print(f"STATUS_CHAT={status_entity.id} -> put in .env")
     globals()["_resolve_chat"] = _real_resolve
-    # wire events with EXACT patterns the audit checks:
-    # events.NewMessage(chats=chats) and chats = [bot_entity] +
-    chats = [bot_entity] + ([group_entity] if group_entity else [])
+    # Watch only the configured bot's direct conversation. P2 group reads and
+    # sends are still available through the owner-approved action tool, never
+    # as automatic task triggers.
+    chats = [bot_entity]
     client.add_event_handler(on_message, events.NewMessage(chats=chats))  # noqa
     # Some course bots edit their initial notification into the actual task.
     client.add_event_handler(on_message, events.MessageEdited(chats=chats))  # noqa
     client.add_event_handler(on_owner_command, events.NewMessage(chats=[status_entity], outgoing=True, pattern=r"^!"))  # noqa
-    client.add_event_handler(on_owner_command, events.NewMessage(chats=[status_entity], outgoing=True))  # noqa
     client.add_event_handler(on_owner_response, events.NewMessage(chats=[status_entity], outgoing=True))  # noqa
     print(
-        "Agent running. Send /test_agent to the bot. "
+        "Agent connected and DISARMED. Send !agent_on in the private status chat "
+        "when you want it to handle new task-style bot announcements; use !agent_off "
+        "when you return. This setting resets after a restart. "
         f"Provider request timeout={LLM_REQUEST_TIMEOUT:g}s; max model turns={min(MAX_TURNS, LLM_MAX_TURNS)}. "
-        "Use !status and !trail in the private status chat for diagnostics."
+        "Use !status and !trail for diagnostics."
     )
     asyncio.create_task(worker())
     await client.run_until_disconnected()
