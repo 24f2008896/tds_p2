@@ -1,6 +1,7 @@
 """TDS P2 Telegram agent - Gemini free-tier build (no Claude SDK).
 Implements the exact interface tests expect: constants, guard, approvals,
 9 tools, on_message, worker, run_task, owner commands, GitHub, trail.
+The deployment is planned on railway
 """
 import asyncio
 import datetime
