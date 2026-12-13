@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+secrets/
+*.session
+*.session-journal
+.venv/
+__pycache__/
+logs/
+workspace/

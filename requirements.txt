@@ -1,0 +1,4 @@
+telethon>=1.46
+python-dotenv
+openai
+google-genai
