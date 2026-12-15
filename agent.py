@@ -220,7 +220,7 @@ def _is_actionable_task(text: str) -> bool:
         "checkpoint guess frozen",
     )
     has_submission_template = bool(re.search(
-        r"(?i)(?:/answer\s+[a-z0-9][a-z0-9_-]{1,80}\s+(?:ANSWER|HASH)\b|/test_agent\s+HASH\b)",
+        r"(?i)(?:/answer\s+[a-z0-9][a-z0-9_-]{1,80}\s+(?:ANSWER|HASH)\b|/test_agent\s+HASH\b|40[- ]character\s+(?:Git\s+)?blob\s+hash|Git\s+blob\s+hash)",
         value,
     ))
     if any(marker in low for marker in hard_feedback_markers):
@@ -984,16 +984,33 @@ async def on_message(event):
 
 
 async def on_owner_command(event):
+    """Handle commands sent by the owner in the private status chat.
+
+    Use the resolved status entity for replies and log both receipt and send
+    failures. Telethon's event.reply() failures were previously swallowed,
+    which made a missed chat/filter look like a silent agent.
+    """
     text = getattr(event, "raw_text", "") or getattr(getattr(event, "message", None), "raw_text", "") or ""
     if not text.startswith("!"):
         return
+    if not getattr(event, "out", True):
+        return
     cmd = text.strip().split()[0].lower()
+    trail("OWNER CMD", f"{cmd} chat={getattr(event, 'chat_id', None)} msg={getattr(event, 'id', None)}")
 
     async def reply(message: str):
         try:
-            await event.reply(message)
-        except Exception:
-            pass
+            if status_entity is not None:
+                reply_to = getattr(event, "id", None)
+                if reply_to is not None:
+                    await client.send_message(status_entity, message, reply_to=reply_to)
+                else:
+                    await client.send_message(status_entity, message)
+            else:
+                await event.reply(message)
+            trail("OWNER REPLY", f"{cmd}: {message[:160]}")
+        except Exception as exc:
+            trail("OWNER REPLY ERR", f"{cmd}: {type(exc).__name__}: {str(exc)[:180]}")
 
     if cmd in ("!agent_on", "!arm"):
         state["armed"] = True
@@ -1326,23 +1343,65 @@ async def _guarded_tool(name, args):
     return {}
 
 
-def _parse_hash_test_task(task_text: str):
-    """Return the exact file line for the explicit git-hash test, else None."""
-    if not re.search(r"(?i)\bgit\s+hash-object\b", task_text):
+def _parse_git_blob_task(task_text: str):
+    """Parse deterministic Git-blob tasks in both hash-command and reply-with-hash forms.
+
+    Returns a small specification, or None when the prompt is not a supported
+    exact-line/blob-hash task. The explicit filename is retained when supplied.
+    """
+    hash_request = re.search(
+        r"(?i)\bgit\s+hash-object\b|\b(?:40[- ]character\s+)?(?:git\s+)?blob\s+hash\b",
+        task_text,
+    )
+    if not hash_request:
         return None
-    if not re.search(r"(?i)\bsend\s+/test_agent\s+HASH\b", task_text):
-        return None
+
     match = re.search(
-        r"(?im)\bWrite this exact line to a file without a newline:[ \t]*\r?\n(?:[ \t]*\r?\n)*([^\r\n]+)",
+        r"(?im)^[ \t]*(?:"
+        r"Write\s+(?P<filename>[A-Za-z0-9_.-]+)\s+containing\s+exactly\s+the\s+following\s+line(?:[ \t]*\([^\r\n)]*\))?"
+        r"|Write\s+this\s+exact\s+line\s+to\s+a\s+file\s+without\s+a\s+newline"
+        r")\s*:[ \t]*\r?\n(?:[ \t]*\r?\n)*(?P<line>[^\r\n]+)",
         task_text,
     )
     if not match:
         return None
-    exact_line = match.group(1)
-    final_match = re.search(r"(?im)^\s*Final answer:\s*(.*?)\s*$", task_text)
+
+    filename = match.group("filename") or "solution.txt"
+    if filename in (".", "..") or "/" in filename or "\\" in filename:
+        raise ValueError("task filename must be a simple name inside the temporary task folder")
+    exact_line = match.group("line")
+    if not exact_line:
+        raise ValueError("task's exact file line is empty")
+
+    final_match = re.search(r"(?im)^[ \t]*Final answer:[ \t]*(.*?)\s*$", task_text)
     if final_match and final_match.group(1) != exact_line:
         raise ValueError("Final answer line does not match the exact file line")
-    return exact_line
+
+    # A newly created temporary repository is required for tasks that ask for
+    # one or ask to commit the file. git hash-object alone does not require it.
+    make_repo = bool(re.search(
+        r"(?i)\b(?:temporary\s+)?git\s+repository\b|\bcommit\s+(?:it|the\s+file)\b",
+        task_text,
+    ))
+    # Practice tasks that specify this command require the command prefix;
+    # awake-style tasks asking for the blob hash require the hash by itself.
+    use_test_agent_prefix = bool(re.search(r"(?i)\bsend\s+/test_agent\s+HASH\b", task_text))
+    # If the prompt asks for a reply, attach it to the originating bot task.
+    reply_to_task = bool(re.search(r"(?i)\breply\s+(?:with|to)\b", task_text))
+
+    return {
+        "line": exact_line,
+        "filename": filename,
+        "make_repo": make_repo,
+        "use_test_agent_prefix": use_test_agent_prefix,
+        "reply_to_task": reply_to_task,
+    }
+
+
+def _parse_hash_test_task(task_text: str):
+    """Backward-compatible helper returning only the exact file line."""
+    spec = _parse_git_blob_task(task_text)
+    return spec["line"] if spec else None
 
 
 def _format_required_answer(task_text: str, answer: str) -> str:
@@ -1419,44 +1478,115 @@ def _git_object_format(task_dir: str) -> str:
     return "sha1"
 
 
-async def _execute_hash_test(task_dir: str, exact_line: str) -> str:
-    """Create solution.txt and compute the same Git blob OID without a shell.
+async def _execute_git_blob_task(
+    task_dir: str,
+    exact_line: str,
+    filename: str = "solution.txt",
+    make_repo: bool = False,
+    use_test_agent_prefix: bool = False,
+) -> str:
+    """Create the exact file, optionally commit it, and run real `git hash-object`.
 
-    `git hash-object` hashes: b"blob " + decimal_length + NUL + file_bytes.
-    This narrowly scoped implementation avoids requiring Linux bubblewrap on
-    macOS and does not execute an unsandboxed shell command.
+    Only fixed Git argument vectors are executed (never a shell or model-supplied
+    command), and the working directory is the unique per-task folder.
     """
     import hashlib
+    import shutil
+    import subprocess
     from pathlib import Path
 
-    target = Path(task_dir) / "solution.txt"
+    root = Path(task_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if filename in (".", "..") or Path(filename).name != filename or "/" in filename or "\\" in filename:
+        return "TASK_BLOCKED: invalid output filename"
+    target = root / filename
     expected = exact_line.encode("utf-8")
-    target.write_bytes(expected)
 
-    # Verify the actual file bytes, including the no-trailing-newline rule.
-    actual = target.read_bytes()
-    if actual != expected:
-        return "TASK_BLOCKED: solution.txt failed exact-byte verification"
-    if actual.endswith((b"\n", b"\r")):
-        return "TASK_BLOCKED: solution.txt unexpectedly ends with a newline"
-
-    object_format = _git_object_format(task_dir)
-    blob_header = b"blob " + str(len(actual)).encode("ascii") + b"\0"
     try:
-        digest = hashlib.new(object_format, blob_header + actual).hexdigest()
-    except Exception as exc:
-        return f"TASK_BLOCKED: unsupported Git object format {object_format}: {exc}"
+        target.write_bytes(expected)
+        actual = target.read_bytes()
+    except OSError as exc:
+        return f"TASK_BLOCKED: could not write exact file: {type(exc).__name__}: {exc}"
 
-    # Independently rebuild the blob input from the bytes on disk and verify
-    # the digest a second time before forming the exact submission string.
-    verify_bytes = target.read_bytes()
-    verify_header = b"blob " + str(len(verify_bytes)).encode("ascii") + b"\0"
-    verified_digest = hashlib.new(object_format, verify_header + verify_bytes).hexdigest()
-    if verify_bytes != expected or verified_digest != digest:
-        return "TASK_BLOCKED: Git-compatible object hash verification failed"
+    if actual != expected or actual.endswith((b"\n", b"\r")):
+        return "TASK_BLOCKED: file failed exact-byte/no-trailing-newline verification"
 
-    trail("HASH VERIFIED", f"solution.txt {object_format} {digest}")
-    return f"/test_agent {digest}"
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return "TASK_BLOCKED: Git executable is not installed or not on PATH"
+
+    # Disable inherited global/system Git configuration and hooks. The only
+    # repository touched is the freshly-created directory for this task.
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(root),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "TDS Task Agent",
+        "GIT_AUTHOR_EMAIL": "tds-agent@example.invalid",
+        "GIT_COMMITTER_NAME": "TDS Task Agent",
+        "GIT_COMMITTER_EMAIL": "tds-agent@example.invalid",
+    }
+
+    def git(args, *, capture_bytes=False):
+        return subprocess.run(
+            [git_exe, *args],
+            cwd=str(root),
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=not capture_bytes,
+            timeout=20,
+        )
+
+    try:
+        if make_repo:
+            git(["init", "--quiet"])
+            git(["add", "--", filename])
+            git(["commit", "--quiet", "-m", "Complete task"])
+
+        # This is the actual requested Git command, operating on the written file.
+        digest = git(["hash-object", "--", filename]).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", digest):
+            return "TASK_BLOCKED: git hash-object did not return a 40-character SHA-1 blob hash"
+
+        expected_digest = hashlib.sha1(
+            b"blob " + str(len(actual)).encode("ascii") + b"\0" + actual
+        ).hexdigest()
+        if digest != expected_digest:
+            return "TASK_BLOCKED: Git hash did not match independent blob-hash verification"
+
+        if make_repo:
+            committed = git(["cat-file", "blob", f"HEAD:{filename}"], capture_bytes=True).stdout
+            status = git(["status", "--porcelain"]).stdout.strip()
+            if committed != expected or status:
+                return "TASK_BLOCKED: committed file did not match exact bytes or repository is not clean"
+
+    except subprocess.TimeoutExpired:
+        return "TASK_BLOCKED: Git operation exceeded 20 seconds"
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return f"TASK_BLOCKED: Git command failed: {detail[:300]}"
+    except OSError as exc:
+        return f"TASK_BLOCKED: Git execution failed: {type(exc).__name__}: {exc}"
+
+    trail("GIT HASH VERIFIED", f"{filename} sha1 {digest} committed={make_repo}")
+    return f"/test_agent {digest}" if use_test_agent_prefix else digest
+
+
+async def _execute_hash_test(task_dir: str, exact_line: str) -> str:
+    """Backward-compatible practice-task helper."""
+    return await _execute_git_blob_task(
+        task_dir,
+        exact_line,
+        filename="solution.txt",
+        make_repo=False,
+        use_test_agent_prefix=True,
+    )
 
 
 async def run_task(msgs):
@@ -1508,10 +1638,10 @@ async def run_task(msgs):
 
         _GAME_FLOW["games_clicked"] = False
         _GAME_FLOW["question_opened"] = False
-        hash_line = None
+        git_blob_spec = None
         parse_error = ""
         try:
-            hash_line = _parse_hash_test_task(task_text)
+            git_blob_spec = _parse_git_blob_task(task_text)
         except ValueError as exc:
             parse_error = f"TASK_BLOCKED: {exc}"
         answer = parse_error
@@ -1525,7 +1655,7 @@ async def run_task(msgs):
         ))
         if parse_error:
             pass
-        elif hash_line is None:
+        elif git_blob_spec is None:
             try:
                 answer = await asyncio.wait_for(
                     _llm_solve(task_text, task_dir),
@@ -1550,9 +1680,21 @@ async def run_task(msgs):
             elif not _GAME_FLOW.get("question_opened"):
                 answer = "TASK_BLOCKED: no verified question-opening action was observed in Games; not submitting"
             else:
-                answer = await _execute_hash_test(task_dir, hash_line)
+                answer = await _execute_git_blob_task(
+                    task_dir,
+                    git_blob_spec["line"],
+                    filename=git_blob_spec["filename"],
+                    make_repo=git_blob_spec["make_repo"],
+                    use_test_agent_prefix=git_blob_spec["use_test_agent_prefix"],
+                )
         else:
-            answer = await _execute_hash_test(task_dir, hash_line)
+            answer = await _execute_git_blob_task(
+                task_dir,
+                git_blob_spec["line"],
+                filename=git_blob_spec["filename"],
+                make_repo=git_blob_spec["make_repo"],
+                use_test_agent_prefix=git_blob_spec["use_test_agent_prefix"],
+            )
 
         failure_prefixes = (
             "LLM error:",
@@ -1587,8 +1729,14 @@ async def run_task(msgs):
 
         reply_to = None
         for m in task_msgs:
-            if "reply to this message" in (getattr(m, "raw_text", "") or "").lower():
+            body = (getattr(m, "raw_text", "") or "").lower()
+            if "reply to this message" in body:
                 reply_to = getattr(m, "id", None)
+                break
+        if reply_to is None and git_blob_spec and git_blob_spec.get("reply_to_task"):
+            # "Reply with the blob hash" means respond in-thread to this task,
+            # even when the bot's text omits the literal phrase "reply to this message".
+            reply_to = next((getattr(m, "id", None) for m in task_msgs if getattr(m, "id", None) is not None), None)
         send_args = {"text": answer}
         if reply_to:
             send_args["reply_to"] = reply_to
@@ -1687,7 +1835,21 @@ async def main():
         from telethon.tl.functions.messages import CreateChatRequest
         r = await client(CreateChatRequest(users=[await client.get_input_entity(me)], title="🤖 TDS P2 Agent"))
         status_entity = r.updates.chats[0]
-        print(f"STATUS_CHAT={status_entity.id} -> put in .env")
+        print(f"STATUS_CHAT={status_entity.id} -> put this exact ID in .env")
+    else:
+        print(f"Using status chat: {getattr(status_entity, 'title', 'TDS P2 Agent')} (ID {status_entity.id})")
+    # Post a visible startup message so the correct status chat is easy to find
+    # in Telegram and can be distinguished from a deleted/older status group.
+    try:
+        await client.send_message(
+            status_entity,
+            "Agent connected and DISARMED. Send !status here, then !agent_on to arm it.",
+        )
+    except Exception as exc:
+        raise SystemExit(
+            f"Could not post to the status chat (ID {getattr(status_entity, 'id', '?')}): "
+            f"{type(exc).__name__}: {str(exc)[:240]}. Check STATUS_CHAT in .env."
+        )
     globals()["_resolve_chat"] = _real_resolve
     # Watch only the configured bot's direct conversation. P2 group reads and
     # sends are still available through the owner-approved action tool, never
@@ -1696,7 +1858,10 @@ async def main():
     client.add_event_handler(on_message, events.NewMessage(chats=chats))  # noqa
     # Some course bots edit their initial notification into the actual task.
     client.add_event_handler(on_message, events.MessageEdited(chats=chats))  # noqa
-    client.add_event_handler(on_owner_command, events.NewMessage(chats=[status_entity], outgoing=True, pattern=r"^!"))  # noqa
+    # Filter to outgoing messages in the exact status chat; command parsing is
+    # handled inside on_owner_command so the event builder cannot drop a command
+    # before it is logged.
+    client.add_event_handler(on_owner_command, events.NewMessage(chats=[status_entity], outgoing=True))  # noqa
     client.add_event_handler(on_owner_response, events.NewMessage(chats=[status_entity], outgoing=True))  # noqa
     print(
         "Agent connected and DISARMED. Send !agent_on in the private status chat "
@@ -1710,4 +1875,7 @@ async def main():
 
 
 if __name__ == "__main__" and os.getenv("AGENT_TEST") != "1":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("Agent stopped by Ctrl+C.")
