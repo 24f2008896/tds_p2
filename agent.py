@@ -1343,59 +1343,52 @@ async def _guarded_tool(name, args):
     return {}
 
 
-def _parse_git_blob_task(task_text: str):
-    """Parse deterministic Git-blob tasks in both hash-command and reply-with-hash forms.
 
-    Returns a small specification, or None when the prompt is not a supported
-    exact-line/blob-hash task. The explicit filename is retained when supplied.
-    """
+def _parse_git_blob_task(task_text: str):
+    """Parse exact-line Git blob tasks, including awake-style tasks."""
+
     hash_request = re.search(
-        r"(?i)\bgit\s+hash-object\b|\b(?:40[- ]character\s+)?(?:git\s+)?blob\s+hash\b",
+        r"(?i)\b(?:git\s+hash-object|blob\s+hash)\b",
         task_text,
     )
     if not hash_request:
         return None
 
     match = re.search(
-        r"(?im)^[ \t]*(?:"
-        r"Write\s+(?P<filename>[A-Za-z0-9_.-]+)\s+containing\s+exactly\s+the\s+following\s+line(?:[ \t]*\([^\r\n)]*\))?"
-        r"|Write\s+this\s+exact\s+line\s+to\s+a\s+file\s+without\s+a\s+newline"
-        r")\s*:[ \t]*\r?\n(?:[ \t]*\r?\n)*(?P<line>[^\r\n]+)",
+        r"(?im)Write\s+(?P<filename>[A-Za-z0-9_.-]+)\s+"
+        r"containing\s+exactly\s+the\s+following\s+line"
+        r"[ \t]*\([^)\r\n]*\)[ \t]*:[ \t]*\r?\n"
+        r"[ \t]*\r?\n*"
+        r"(?P<line>[^\r\n]+)",
         task_text,
     )
+
     if not match:
         return None
 
-    filename = match.group("filename") or "solution.txt"
-    if filename in (".", "..") or "/" in filename or "\\" in filename:
-        raise ValueError("task filename must be a simple name inside the temporary task folder")
+    filename = match.group("filename")
     exact_line = match.group("line")
-    if not exact_line:
-        raise ValueError("task's exact file line is empty")
 
-    final_match = re.search(r"(?im)^[ \t]*Final answer:[ \t]*(.*?)\s*$", task_text)
-    if final_match and final_match.group(1) != exact_line:
-        raise ValueError("Final answer line does not match the exact file line")
+    if filename in (".", "..") or "/" in filename or "\\" in filename:
+        raise ValueError("Invalid task filename")
 
-    # A newly created temporary repository is required for tasks that ask for
-    # one or ask to commit the file. git hash-object alone does not require it.
     make_repo = bool(re.search(
         r"(?i)\b(?:temporary\s+)?git\s+repository\b|\bcommit\s+(?:it|the\s+file)\b",
         task_text,
     ))
-    # Practice tasks that specify this command require the command prefix;
-    # awake-style tasks asking for the blob hash require the hash by itself.
-    use_test_agent_prefix = bool(re.search(r"(?i)\bsend\s+/test_agent\s+HASH\b", task_text))
-    # If the prompt asks for a reply, attach it to the originating bot task.
-    reply_to_task = bool(re.search(r"(?i)\breply\s+(?:with|to)\b", task_text))
 
     return {
         "line": exact_line,
         "filename": filename,
         "make_repo": make_repo,
-        "use_test_agent_prefix": use_test_agent_prefix,
-        "reply_to_task": reply_to_task,
+        "use_test_agent_prefix": bool(re.search(
+            r"(?i)\bsend\s+/test_agent\s+HASH\b", task_text
+        )),
+        "reply_to_task": bool(re.search(
+            r"(?i)\breply\s+(?:with|to)\b", task_text
+        )),
     }
+
 
 
 def _parse_hash_test_task(task_text: str):
