@@ -2314,30 +2314,64 @@ async def worker():
 
 
 async def _real_resolve(name: str):
-    # "saved"/"me", @username, Telegram marked peer ID, or dialog title.
+    # "saved"/"me", @username, Telegram Web K peer ID, Telethon marked
+    # peer ID, bare entity ID, or dialog title.
     if str(name).lower() in ("saved", "me"):
         return me, "your Saved Messages"
-    wanted_marked_id = None
+    wanted_id = None
     try:
-        wanted_marked_id = int(str(name).strip())
+        wanted_id = int(str(name).strip())
     except (TypeError, ValueError):
         pass
+
     async for d in client.iter_dialogs():
         ent = d.entity
         if str(getattr(ent, "username", "")).lower() == str(name).lstrip("@").lower():
             title = getattr(ent, "title", None) or getattr(ent, "username", None) or str(name)
             return ent, f"{d.name} group/channel id={ent.id} members={getattr(d, 'participants_count', '?')}"
-        matched_id = str(getattr(ent, "id", "")) == str(name)
-        if wanted_marked_id is not None:
+
+        entity_id = getattr(ent, "id", None)
+        matched_id = str(entity_id) == str(name)
+        marked_id = None
+        try:
+            from telethon.utils import get_peer_id
+            marked_id = int(get_peer_id(ent))
+        except Exception:
+            pass
+
+        if wanted_id is not None:
+            # Telegram Web K may show a basic-group peer as -<id>, while
+            # Telethon exposes entity.id as the corresponding positive <id>.
+            # For channels/supergroups, get_peer_id() may instead be -100<id>.
+            matched_id = matched_id or (entity_id is not None and abs(wanted_id) == int(entity_id))
+            matched_id = matched_id or (marked_id is not None and marked_id == wanted_id)
+        if matched_id or d.name == name:
+            return ent, (
+                f"{d.name} entity_id={entity_id} marked_peer_id={marked_id} "
+                f"configured_id={wanted_id}"
+            )
+    return None, name
+
+
+async def _p2_dialog_diagnostics(limit: int = 30) -> str:
+    """Summarize visible group dialogs without exposing credentials or message contents."""
+    rows = []
+    try:
+        async for d in client.iter_dialogs():
+            ent = d.entity
+            if not (getattr(d, "is_group", False) or getattr(d, "is_channel", False)):
+                continue
             try:
                 from telethon.utils import get_peer_id
-                matched_id = matched_id or int(get_peer_id(ent)) == wanted_marked_id
+                marked = get_peer_id(ent)
             except Exception:
-                # Basic group Web links commonly use -<positive Chat.id>.
-                matched_id = matched_id or abs(wanted_marked_id) == int(getattr(ent, "id", 0))
-        if matched_id or d.name == name:
-            return ent, f"{d.name} id={getattr(ent, 'id', '?')} marked_id={wanted_marked_id}"
-    return None, name
+                marked = "?"
+            rows.append(f"{d.name!r}: entity_id={getattr(ent, 'id', '?')} peer_id={marked}")
+            if len(rows) >= limit:
+                break
+    except Exception as exc:
+        return f"Could not list Telegram group dialogs: {type(exc).__name__}: {str(exc)[:180]}"
+    return "Visible group dialogs (first %d): %s" % (limit, "; ".join(rows) if rows else "none found")
 
 
 def git_blob_hash(content: str) -> str:
@@ -2364,9 +2398,11 @@ async def main():
     if P2_GROUP:
         group_entity, group_label = await _real_resolve(P2_GROUP)
         if group_entity is None:
+            diagnostics = await _p2_dialog_diagnostics()
             raise SystemExit(
-                "P2_GROUP was configured but could not be found in Telegram dialogs. "
-                "Use the exact group title, @username, or numeric dialog ID."
+                "P2_GROUP was configured but could not be matched in the dialogs for the "
+                "currently authorized Telegram account. Set P2_GROUP to the exact group "
+                "title, @username, Telethon entity ID, or Telegram peer ID. " + diagnostics
             )
         print(f"P2 group configured: {group_label}")
 
