@@ -2487,6 +2487,13 @@ async def main():
     asyncio.create_task(worker())
     asyncio.create_task(_pause_expiry_watcher())
 
+    # Keep asyncio.run() alive so Telethon can continue receiving updates.
+    # Without this await, main() returns immediately after startup, asyncio.run
+    # cancels the worker/watchers and closes the event loop; consequently
+    # commands such as !status never reach on_owner_command.
+    print("Telegram event handlers active; waiting for incoming updates.")
+    await client.run_until_disconnected()
+
 
 if __name__ == "__main__" and os.getenv("AGENT_TEST") != "1":
     try:
