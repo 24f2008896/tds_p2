@@ -2406,37 +2406,60 @@ async def main():
             )
         print(f"P2 group configured: {group_label}")
 
-    # status group: create if missing (private megagroup, only you)
-    schat = STATUS_CHAT or os.getenv("STATUS_CHAT", "")
-    if schat:
-        try:
-            status_entity = await client.get_entity(int(schat))
-        except Exception:
-            status_entity = None
-    if status_entity is None:
-        # create private group with only you
-        from telethon.tl.functions.messages import CreateChatRequest
-        r = await client(CreateChatRequest(users=[await client.get_input_entity(me)], title="🤖 TDS P2 Agent"))
-        status_entity = r.updates.chats[0]
-        print(f"STATUS_CHAT={status_entity.id} -> put this exact ID in .env")
+    # Use an existing dialog for status updates. A one-member basic group
+    # created with CreateChatRequest(users=[me]) is not a reliable destination:
+    # Telegram may return a Chat object that cannot actually receive messages.
+    # Saved Messages is the safe default and also supports owner commands.
+    schat = (STATUS_CHAT or "saved").strip()
+    if schat.casefold() in ("saved", "me", "self"):
+        status_entity = me
+        status_label = "Saved Messages"
     else:
-        print(f"Using status chat: {getattr(status_entity, 'title', 'TDS P2 Agent')} (ID {status_entity.id})")
+        status_entity, status_label = await _real_resolve(schat)
+        if status_entity is None:
+            trail("STATUS FALLBACK", f"could not resolve {schat!r}; using Saved Messages")
+            print(f"STATUS_CHAT {schat!r} was not found in dialogs; falling back to Saved Messages")
+            status_entity = me
+            status_label = "Saved Messages"
+
+    print(f"Using status destination: {status_label} (ID {getattr(status_entity, 'id', '?')})")
     _refresh_pause_state()
     # Post a visible startup message with the actual startup arm/pause state.
+    startup_state = (
+        f"ARMED, PAUSED ({int(_refresh_pause_state())}s left)"
+        if state.get("paused") else "ARMED"
+    )
+    startup_message = (
+        f"Agent connected: {startup_state}. Use !pause for 20 minutes; "
+        f"!manual_next skips a manually launched task. P2_TEST_MODE={P2_TEST_MODE}."
+    )
     try:
-        startup_state = (
-            f"ARMED, PAUSED ({int(_refresh_pause_state())}s left)"
-            if state.get("paused") else "ARMED"
-        )
-        await client.send_message(
-            status_entity,
-            f"Agent connected: {startup_state}. Use !pause for 20 minutes; !manual_next skips a manually launched task. P2_TEST_MODE={P2_TEST_MODE}.",
-        )
+        await client.send_message(status_entity, startup_message)
     except Exception as exc:
-        raise SystemExit(
-            f"Could not post to the status chat (ID {getattr(status_entity, 'id', '?')}): "
-            f"{type(exc).__name__}: {str(exc)[:240]}. Check STATUS_CHAT in .env."
-        )
+        # Recover from stale/inaccessible STATUS_CHAT IDs, including a chat
+        # that appears in the dialog cache but is rejected by Telegram.
+        if status_entity is not me:
+            trail(
+                "STATUS FALLBACK",
+                f"send to configured status chat failed ({type(exc).__name__}); retrying Saved Messages",
+            )
+            print(
+                f"Status chat {getattr(status_entity, 'id', '?')} rejected "
+                f"({type(exc).__name__}); retrying with Saved Messages"
+            )
+            status_entity = me
+            try:
+                await client.send_message(status_entity, startup_message)
+            except Exception as fallback_exc:
+                raise SystemExit(
+                    "Could not post startup status to the configured chat or Saved Messages: "
+                    f"{type(fallback_exc).__name__}: {str(fallback_exc)[:240]}"
+                )
+        else:
+            raise SystemExit(
+                "Could not post startup status to Saved Messages: "
+                f"{type(exc).__name__}: {str(exc)[:240]}"
+            )
     globals()["_resolve_chat"] = _real_resolve
     # Watch the bot's private conversation for tasks and the configured P2
     # group only for exact /answer commands from Vishal and Biplov. The group
