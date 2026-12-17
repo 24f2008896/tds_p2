@@ -171,6 +171,7 @@ _LAST_MANUAL_BOT_INTERACTION = 0.0
 _MANUAL_INTERACTION_CONSUMED = True
 _AUTOMATED_OUTGOING_UNTIL = 0.0
 _AWAKE_NOTICE_UNTIL = 0.0
+_AGENT_TEST_NOTICE_UNTIL = 0.0
 _RELAY_SELF_SHARED: set[str] = set()
 
 
@@ -207,9 +208,14 @@ def _is_awake_task_notice(text: str) -> bool:
     return bool(re.search(r"(?im)^\s*Agent,\s*are you awake\?", text or ""))
 
 
+def _is_agent_test_notice(text: str) -> bool:
+    """Agent test announcements are immediate, even without an Awake prefix."""
+    return bool(re.match(r"(?is)^\s*(?:🆕\s*)?Agent test\b", text or ""))
+
+
 def _task_start_delay_seconds(text: str) -> int:
-    """Awake tasks start immediately; all other actionable tasks wait 2 minutes."""
-    return 0 if _is_awake_task_notice(text) else TASK_DELAY_SECONDS
+    """Awake and Agent test tasks start immediately; other tasks wait 2 minutes."""
+    return 0 if (_is_awake_task_notice(text) or _is_agent_test_notice(text)) else TASK_DELAY_SECONDS
 
 
 def _record_manual_bot_interaction(text: str) -> None:
@@ -402,7 +408,11 @@ def _is_actionable_task(text: str) -> bool:
         value,
     ))
 
-    if _is_awake_task_notice(value):
+    if _is_awake_task_notice(value) or _is_agent_test_notice(value):
+        # A standalone title is only a notice; the task body may arrive in the
+        # next Telegram message and is collected by the short notice window.
+        if re.fullmatch(r"(?:🆕\s*)?Agent test\s*\(\s*\d+\s+marks?\s*\)\.?", value, re.I):
+            return False
         return True
     if has_action_language and (has_deadline or has_reply_instruction):
         return True
@@ -1381,7 +1391,7 @@ async def on_owner_bot_interaction(event):
 
 async def on_message(event):
     """Queue new or edited messages from the configured bot, once per text version."""
-    global _AWAKE_NOTICE_UNTIL
+    global _AWAKE_NOTICE_UNTIL, _AGENT_TEST_NOTICE_UNTIL
     try:
         msg = event.message
         sender = await msg.get_sender()
@@ -1403,7 +1413,9 @@ async def on_message(event):
         mid = getattr(msg, "id", None)
         raw = getattr(msg, "raw_text", "") or ""
         if _is_awake_task_notice(raw):
-            _AWAKE_NOTICE_UNTIL = time.time() + 45.0
+            _AWAKE_NOTICE_UNTIL = time.time() + 90.0
+        if _is_agent_test_notice(raw):
+            _AGENT_TEST_NOTICE_UNTIL = time.time() + 90.0
         if mid is not None:
             previous = _SEEN_BOT_MESSAGES.get(int(mid))
             if previous == raw:
@@ -1805,20 +1817,37 @@ def _parse_git_blob_task(task_text: str):
     if not hash_request:
         return None
 
+    # First support the explicit filename form, e.g.:
+    #   Write awake.txt containing exactly the following line (no newline):
+    # Also support course prompts that omit the filename:
+    #   Write this exact line to a file without a newline:
+    # In that case use a deterministic task-local filename. Never send a
+    # Git/hash task to the LLM merely because its wording omitted a filename.
     match = re.search(
-        r"(?im)Write\s+(?P<filename>[A-Za-z0-9_.-]+)\s+"
+        r"(?im)\bWrite\s+(?P<filename>[A-Za-z0-9_.-]+)\s+"
         r"containing\s+exactly\s+the\s+following\s+line"
         r"[ \t]*\([^)\r\n]*\)[ \t]*:[ \t]*\r?\n"
         r"[ \t]*\r?\n*"
         r"(?P<line>[^\r\n]+)",
         task_text,
     )
-
-    if not match:
-        return None
-
-    filename = match.group("filename")
-    exact_line = match.group("line")
+    if match:
+        filename = match.group("filename")
+        exact_line = match.group("line")
+    else:
+        generic_match = re.search(
+            r"(?im)\bWrite\s+this exact line to a file"
+            r"(?:\s+without a newline)?[ \t]*:[ \t]*\r?\n"
+            r"[ \t]*\r?\n*"
+            r"(?P<line>[^\r\n]+)",
+            task_text,
+        )
+        if not generic_match:
+            raise ValueError(
+                "Git hash task was recognized, but its exact file line could not be parsed"
+            )
+        filename = "solution.txt"
+        exact_line = generic_match.group("line")
 
     if filename in (".", "..") or "/" in filename or "\\" in filename:
         raise ValueError("Invalid task filename")
@@ -2044,7 +2073,7 @@ async def _execute_hash_test(task_dir: str, exact_line: str) -> str:
 
 
 async def run_task(msgs):
-    global _AWAKE_NOTICE_UNTIL
+    global _AWAKE_NOTICE_UNTIL, _AGENT_TEST_NOTICE_UNTIL
     texts = [getattr(m, "raw_text", "") or str(m) for m in msgs]
     combined_text = "\n\n---\n\n".join(texts).strip()
     if not combined_text:
@@ -2061,7 +2090,13 @@ async def run_task(msgs):
         or _is_awake_task_notice(combined_text)
         or time.time() <= _AWAKE_NOTICE_UNTIL
     )
-    if _parse_relay_task(combined_text) is not None or awake_triggered:
+    agent_test_triggered = (
+        any(_is_agent_test_notice(t) for t in texts)
+        or _is_agent_test_notice(combined_text)
+        or time.time() <= _AGENT_TEST_NOTICE_UNTIL
+    )
+    immediate_triggered = awake_triggered or agent_test_triggered
+    if _parse_relay_task(combined_text) is not None or immediate_triggered:
         task_msgs = list(msgs)
         task_text = combined_text
     else:
@@ -2081,13 +2116,16 @@ async def run_task(msgs):
             return
 
     task_key = _task_key(task_text, task_msgs)
-    if awake_triggered:
+    if immediate_triggered:
         details = re.sub(r"(?im)^\s*Agent,\s*are you awake\?.*$", "", task_text).strip()
-        details = re.sub(r"(?im)^(?:Agent test\s*\(\s*\d+\s+marks?\s*\)\.?|🆕)\s*$", "", details).strip()
-        if not details or not re.search(r"(?i)\b(?:create|write|compute|calculate|send|submit|reply|open|choose|select|enter|give|build|find|check|read|share|commit|deadline|/answer)\b", details):
-            trail("TASK WAIT", "awake announcement received without task details")
+        details = re.sub(r"(?im)^\s*(?:🆕\s*)?Agent test\s*(?:\(\s*\d+\s+marks?\s*\))?\.?\s*$", "", details).strip()
+        if not details or not re.search(r"(?i)\b(?:create|write|compute|calculate|send|submit|reply|open|choose|select|enter|give|build|find|check|read|share|commit|deadline|/answer|hash-object)\b", details):
+            trail("TASK WAIT", "immediate task announcement received without task details")
             return
-        _AWAKE_NOTICE_UNTIL = 0.0
+        if awake_triggered:
+            _AWAKE_NOTICE_UNTIL = 0.0
+        if agent_test_triggered:
+            _AGENT_TEST_NOTICE_UNTIL = 0.0
 
     manual_reason = _consume_manual_task_suppression()
     if manual_reason:
@@ -2111,12 +2149,6 @@ async def run_task(msgs):
             await client.send_message(status_entity, "Task ignored: its stated deadline has already passed. No answer was sent.")
         except Exception:
             pass
-        return
-
-    # Course bots sometimes send a title/score notification before the actual
-    # instructions. Do not waste an LLM request on a title-only message.
-    if re.fullmatch(r"(?:🆕\s*)?Agent test\s*\(\s*\d+\s+marks?\s*\)\.?", task_text, re.I):
-        trail("TASK SKIP", "standalone Agent test header")
         return
 
     try:

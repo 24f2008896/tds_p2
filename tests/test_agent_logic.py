@@ -86,6 +86,7 @@ class AgentLogicTests(unittest.TestCase):
         agent._LAST_MANUAL_BOT_INTERACTION = 0.0
         agent._MANUAL_INTERACTION_CONSUMED = True
         agent._AWAKE_NOTICE_UNTIL = 0.0
+        agent._AGENT_TEST_NOTICE_UNTIL = 0.0
         agent._RELAY_GROUP_ANSWERS.clear()
         agent._RELAY_SELF_SHARED.clear()
 
@@ -96,6 +97,14 @@ class AgentLogicTests(unittest.TestCase):
 
     def test_other_tasks_wait_two_minutes(self):
         self.assertEqual(agent._task_start_delay_seconds("Create a file and submit it."), 120)
+
+    def test_agent_test_prefix_starts_immediately(self):
+        title = "Agent test (0 marks)"
+        prompt = title + "\nWrite an exact line and send /test_agent HASH."
+        self.assertTrue(agent._is_agent_test_notice(title))
+        self.assertTrue(agent._is_actionable_task(prompt))
+        self.assertEqual(agent._task_start_delay_seconds(prompt), 0)
+        self.assertEqual(agent._task_start_delay_seconds(title), 0)
 
     def test_agent_starts_armed_by_default(self):
         self.assertTrue(agent.state["armed"])
@@ -199,6 +208,44 @@ class AgentLogicTests(unittest.TestCase):
             self.assertIs(client.sent[0][0], saved)
             self.assertIsNot(client.sent[0][0], group)
         asyncio.run(run())
+
+    def test_generic_git_hash_prompt_without_filename_is_parsed_deterministically(self):
+        prompt = (
+            "Agent test (0 marks). Write this exact line to a file without a newline:\n\n"
+            "Practice task MN1_lqslrnKUh3BM\n\n"
+            "Run git hash-object on the file. Send /test_agent HASH within 10 minutes."
+        )
+        self.assertTrue(agent._is_actionable_task(prompt))
+        spec = agent._parse_git_blob_task(prompt)
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec["filename"], "solution.txt")
+        self.assertEqual(spec["line"], "Practice task MN1_lqslrnKUh3BM")
+        self.assertFalse(spec["make_repo"])
+        self.assertTrue(spec["use_test_agent_prefix"])
+
+        async def run():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                result = await agent._execute_git_blob_task(
+                    temp_dir,
+                    spec["line"],
+                    filename=spec["filename"],
+                    make_repo=spec["make_repo"],
+                    use_test_agent_prefix=spec["use_test_agent_prefix"],
+                )
+                expected_hash = hashlib.sha1(
+                    b"blob 30\0Practice task MN1_lqslrnKUh3BM"
+                ).hexdigest()
+                self.assertEqual(result, f"/test_agent {expected_hash}")
+                self.assertEqual(
+                    (Path(temp_dir) / "solution.txt").read_bytes(),
+                    b"Practice task MN1_lqslrnKUh3BM",
+                )
+        asyncio.run(run())
+
+    def test_git_hash_task_with_unparseable_line_fails_closed(self):
+        prompt = "Write something and run git hash-object on the file. Send /test_agent HASH."
+        with self.assertRaisesRegex(ValueError, "exact file line could not be parsed"):
+            agent._parse_git_blob_task(prompt)
 
     def test_git_blob_hash_and_temporary_commit(self):
         async def run():
