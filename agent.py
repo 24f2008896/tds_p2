@@ -61,9 +61,7 @@ STATUS_CHAT = _config("STATUS_CHAT")
 BOT_USERNAME = _config("BOT_USERNAME", "tdsiitmbot")
 P2_GROUP = _config("P2_GROUP", "-5734234181")
 P2_TEST_MODE = _config("P2_TEST_MODE", "1").strip().casefold() in ("1", "true", "yes", "on")
-# Tasks start as soon as the task announcement is collected. Legacy Railway
-# TASK_DELAY_SECONDS values are intentionally ignored.
-TASK_DELAY_SECONDS = 0
+TASK_DELAY_SECONDS = max(0, min(int(_config("TASK_DELAY_SECONDS", "120")), 3600))
 MANUAL_ACTION_WINDOW_SECONDS = max(30, min(int(_config("MANUAL_ACTION_WINDOW_SECONDS", "180")), 900))
 GITHUB_TOKEN = _config("GITHUB_TOKEN")
 
@@ -122,40 +120,9 @@ bot_entity = None
 group_entity = None
 status_entity = None
 
-# Timed pause and temporary disarm both survive Railway restarts.
+# The agent starts armed. Only the timed pause is persisted across restarts;
+# a pause expires automatically 20 minutes after !pause was issued.
 PAUSE_STATE_FILE = os.path.join(SECRETS, "agent-pause.json")
-AGENT_OFF_STATE_FILE = os.path.join(SECRETS, "agent-off.json")
-AGENT_OFF_SECONDS = 5 * 60
-
-
-def _load_agent_off_until() -> float | None:
-    try:
-        with open(AGENT_OFF_STATE_FILE, "r", encoding="utf-8") as f:
-            value = json.load(f).get("agent_off_until")
-        parsed = float(value)
-        return parsed if parsed > time.time() else None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
-
-
-def _persist_agent_off_until(value: float | None) -> None:
-    temp = AGENT_OFF_STATE_FILE + ".tmp"
-    try:
-        if value is None:
-            try:
-                os.remove(AGENT_OFF_STATE_FILE)
-            except FileNotFoundError:
-                pass
-            return
-        with open(temp, "w", encoding="utf-8") as f:
-            json.dump({"agent_off_until": float(value)}, f)
-        os.replace(temp, AGENT_OFF_STATE_FILE)
-    except OSError as exc:
-        trail("OFF SAVE", str(exc)[:160])
-        try:
-            os.remove(temp)
-        except OSError:
-            pass
 
 
 def _load_pause_until() -> float | None:
@@ -189,10 +156,8 @@ def _persist_pause_until(value: float | None) -> None:
 
 
 _initial_pause_until = _load_pause_until()
-_initial_agent_off_until = _load_agent_off_until()
 state = {
-    "armed": not bool(_initial_agent_off_until),
-    "agent_off_until": _initial_agent_off_until,
+    "armed": True,
     "paused": bool(_initial_pause_until),
     "pause_until": _initial_pause_until,
     "busy": False,
@@ -208,22 +173,6 @@ _AUTOMATED_OUTGOING_UNTIL = 0.0
 _AWAKE_NOTICE_UNTIL = 0.0
 _AGENT_TEST_NOTICE_UNTIL = 0.0
 _RELAY_SELF_SHARED: set[str] = set()
-
-
-def _refresh_agent_off_state() -> float:
-    """Re-arm automatically when the five-minute !agent_off window expires."""
-    until = state.get("agent_off_until")
-    if not until:
-        return 0.0
-    remaining = max(0.0, float(until) - time.time())
-    if remaining <= 0:
-        state["agent_off_until"] = None
-        state["armed"] = True
-        _persist_agent_off_until(None)
-        trail("AGENT AUTO-ON", "five-minute !agent_off window expired")
-        return 0.0
-    state["armed"] = False
-    return remaining
 
 
 def _refresh_pause_state() -> float:
@@ -244,18 +193,14 @@ def _refresh_pause_state() -> float:
 
 
 async def _wait_until_active() -> bool:
-    """Wait for timed pause/disarm windows to expire before resuming work."""
+    """Wait out a timed pause; return False if manually disarmed meanwhile."""
     while True:
-        off_remaining = _refresh_agent_off_state()
-        if off_remaining > 0:
-            await asyncio.sleep(min(5.0, max(0.2, off_remaining)))
-            continue
         if not state.get("armed"):
             return False
-        pause_remaining = _refresh_pause_state()
-        if pause_remaining <= 0:
+        remaining = _refresh_pause_state()
+        if remaining <= 0:
             return True
-        await asyncio.sleep(min(5.0, max(0.2, pause_remaining)))
+        await asyncio.sleep(min(5.0, max(0.2, remaining)))
 
 
 def _is_awake_task_notice(text: str) -> bool:
@@ -269,8 +214,8 @@ def _is_agent_test_notice(text: str) -> bool:
 
 
 def _task_start_delay_seconds(text: str) -> int:
-    """All recognized tasks start immediately; no 120-second buffer is used."""
-    return 0
+    """Awake and Agent test tasks start immediately; other tasks wait 2 minutes."""
+    return 0 if (_is_awake_task_notice(text) or _is_agent_test_notice(text)) else TASK_DELAY_SECONDS
 
 
 def _record_manual_bot_interaction(text: str) -> None:
@@ -347,12 +292,9 @@ current_task_dir = {"path": WORK}
 # Per-task navigation evidence. Reset before each task.
 _GAME_FLOW = {"games_clicked": False, "question_opened": False}
 _SEEN_BOT_MESSAGES: dict[int, str] = {}
-# Relay fragments are collected only from the two named peers. The private
-# task supplies Revathi's own fragment; the three numbered pieces are joined
-# as soon as all positions are present.
-_RELAY_GROUP_ANSWERS: dict[str, dict[str, dict]] = {}  # legacy diagnostics
-_RELAY_GROUP_FRAGMENTS: dict[str, dict[int, dict]] = {}
-_ACTIVE_RELAY_FRAGMENT_SPEC: dict | None = None
+# Only validated /answer commands from the two named peers are retained here.
+# This is used solely to wait for both peers before Revathi's own submission.
+_RELAY_GROUP_ANSWERS: dict[str, dict[str, dict]] = {}
 _RELAY_CHANGED = asyncio.Event()
 # The existing Railway volume is mounted at /app/secrets. Keep the small task
 # deduplication ledger beside (not inside or modifying) the Telethon session.
@@ -615,182 +557,103 @@ async def _record_relay_group_message(msg, slug: str | None = None) -> None:
         trail("RELAY GROUP ERR", f"{type(exc).__name__}: {str(exc)[:150]}")
 
 
-async def _record_relay_group_fragment(msg, spec: dict | None = None) -> None:
-    """Record a numbered fragment from Vishal or Biplov for the active Relay."""
-    try:
-        if spec is None or getattr(msg, "out", False):
-            return
-        raw = (getattr(msg, "raw_text", "") or "").strip()
-        match = re.fullmatch(
-            r"(?is)(?:fragment\s*)?(?P<position>[1-3])\s*[:=\-]\s*(?P<fragment>[a-z0-9]{4,64})",
-            raw,
-        )
-        if not match:
-            return
-        msg_date = getattr(msg, "date", None)
-        started_at = spec.get("started_at")
-        if started_at is not None and isinstance(msg_date, datetime.datetime):
-            dt = msg_date
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
-            if dt.timestamp() < float(started_at):
-                return
-
-        sender = await msg.get_sender()
-        member = _relay_peer_from_sender(sender)
-        if member not in ("vishal", "biplov"):
-            return
-        sender_id = getattr(sender, "id", None) or getattr(msg, "sender_id", None)
-        own_id = getattr(me, "id", None)
-        if sender_id is None or (own_id is not None and int(sender_id) == int(own_id)):
-            return
-
-        position = int(match.group("position"))
-        fragment = match.group("fragment").upper()
-        own_position = int(spec["position"])
-        if position == own_position:
-            trail("RELAY FRAG", f"ignored peer fragment in Revathi's slot ({position})")
-            return
-
-        slug_key = str(spec["slug"]).casefold()
-        cache = _RELAY_GROUP_FRAGMENTS.setdefault(slug_key, {})
-        existing = cache.get(position)
-        if existing and existing.get("sender_id") != int(sender_id):
-            trail("RELAY FRAG", f"ignored conflicting sender for slot {position}")
-            return
-        member_slot = next(
-            (slot for slot, item in cache.items()
-             if item.get("member") == member and slot != position),
-            None,
-        )
-        if member_slot is not None:
-            trail("RELAY FRAG", f"ignored {member}: already supplied slot {member_slot}")
-            return
-
-        cache[position] = {
-            "fragment": fragment,
-            "sender_id": int(sender_id),
-            "member": member,
-            "message_id": getattr(msg, "id", None),
-        }
-        if len(_RELAY_GROUP_FRAGMENTS) > 50:
-            oldest = next(iter(_RELAY_GROUP_FRAGMENTS))
-            if oldest != slug_key:
-                _RELAY_GROUP_FRAGMENTS.pop(oldest, None)
-        trail("RELAY FRAG", f"received slot {position} from {member} for {spec['slug']}")
-        _RELAY_CHANGED.set()
-    except Exception as exc:
-        trail("RELAY FRAG ERR", f"{type(exc).__name__}: {str(exc)[:150]}")
-
-
 async def on_group_message(event):
-    """Observe P2 traffic for peer fragments (and legacy /answer diagnostics)."""
+    """Observe P2-group traffic only for the two expected Relay /answer commands."""
     try:
         if group_entity is None or getattr(event, "chat_id", None) is None:
             return
         await _record_relay_group_message(event.message)
-        if _ACTIVE_RELAY_FRAGMENT_SPEC is not None:
-            await _record_relay_group_fragment(event.message, _ACTIVE_RELAY_FRAGMENT_SPEC)
     except Exception as exc:
         trail("RELAY EVENT ERR", f"{type(exc).__name__}: {str(exc)[:150]}")
 
 
 async def _wait_for_relay_peers(spec: dict) -> tuple[str | None, str]:
-    """Collect both peer fragments, combine all three positions and return the sequence."""
-    global _ACTIVE_RELAY_FRAGMENT_SPEC
+    """Wait for both peers' own group /answer commands, then validate our slot."""
     if group_entity is None:
-        return None, "TASK_BLOCKED: P2_GROUP is not configured; cannot collect the two peer fragments"
+        return None, "TASK_BLOCKED: P2_GROUP is not configured; cannot verify the two peer submissions"
 
     slug = spec["slug"]
     key = slug.casefold()
-    own_position = int(spec["position"])
-    own_fragment = str(spec["fragment"]).upper()
+    answers = _RELAY_GROUP_ANSWERS.setdefault(key, {})
+
+    # Do the two actions explicitly requested for Revathi: open this Relay in
+    # the P2 group, then share only Revathi's numbered fragment. In test mode
+    # both messages are redirected to the owner's Saved Messages.
+    if key not in _RELAY_SELF_SHARED:
+        open_command = f"/open@{BOT_USERNAME.lstrip('@')} {slug}"
+        open_result = await _send_p2_message(open_command)
+        if not open_result.startswith("sent"):
+            return None, f"TASK_BLOCKED: could not send the Relay open command: {open_result}"
+        fragment_message = f"{spec['position']}: {spec['fragment'].upper()}"
+        fragment_result = await _send_p2_message(fragment_message)
+        if not fragment_result.startswith("sent"):
+            return None, f"TASK_BLOCKED: could not share Revathi's fragment: {fragment_result}"
+        _RELAY_SELF_SHARED.add(key)
+
+    # Catch messages sent before this task handler began waiting. We read only
+    # enough recent P2-group history to find the exact Relay command; other
+    # messages are discarded by _record_relay_group_message.
+    try:
+        async for prior in client.iter_messages(group_entity, limit=250):
+            await _record_relay_group_message(prior, slug=slug)
+    except Exception as exc:
+        trail("RELAY HISTORY", f"could not inspect group history: {type(exc).__name__}: {str(exc)[:120]}")
+        return None, "TASK_BLOCKED: could not verify the P2 group history for peer /answer commands"
+
+    now = time.time()
     deadline = spec.get("deadline")
     if deadline is None:
-        deadline = time.time() + TASK_TIMEOUT
-    if float(deadline) <= time.time():
+        deadline = now + TASK_TIMEOUT
+    if deadline <= now:
         return None, "TASK_BLOCKED: the Relay deadline has already passed"
-
-    # Seed our own numbered piece; peer fragments are read live and from recent
-    # history, so a peer posting just before this handler starts is not missed.
-    own_id = getattr(me, "id", None)
-    fragments = {
-        own_position: {
-            "fragment": own_fragment,
-            "sender_id": int(own_id) if own_id is not None else None,
-            "member": "revathi",
-            "message_id": None,
-        }
-    }
-    _RELAY_GROUP_FRAGMENTS[key] = fragments
-    _ACTIVE_RELAY_FRAGMENT_SPEC = spec
+    # With an explicit course deadline, wait until that deadline. TASK_TIMEOUT
+    # remains the fallback only when the bot did not provide a parseable time.
+    deadline = float(deadline)
 
     try:
-        # Open the Relay and share only Revathi's assigned fragment.
-        if key not in _RELAY_SELF_SHARED:
-            open_command = f"/open@{BOT_USERNAME.lstrip('@')} {slug}"
-            open_result = await _send_p2_message(open_command)
-            if not open_result.startswith("sent"):
-                return None, f"TASK_BLOCKED: could not send the Relay open command: {open_result}"
-            fragment_message = f"{own_position}: {own_fragment}"
-            fragment_result = await _send_p2_message(fragment_message)
-            if not fragment_result.startswith("sent"):
-                return None, f"TASK_BLOCKED: could not share Revathi's fragment: {fragment_result}"
-            _RELAY_SELF_SHARED.add(key)
+        await client.send_message(
+            status_entity,
+            f"Relay {slug}: waiting for Vishal and Biplov to submit their own /answer commands in the P2 group. Revathi's answer will be sent only after both are verified.",
+        )
+    except Exception:
+        pass
 
-        try:
-            async for prior in client.iter_messages(group_entity, limit=250):
-                await _record_relay_group_fragment(prior, spec)
-        except Exception as exc:
-            trail("RELAY HISTORY", f"could not inspect fragment history: {type(exc).__name__}: {str(exc)[:120]}")
-            return None, "TASK_BLOCKED: could not inspect P2 group history for the two peer fragments"
+    while time.time() < deadline:
+        _RELAY_CHANGED.clear()
+        remaining = _refresh_pause_state()
+        if not state.get("armed"):
+            return None, "TASK_BLOCKED: agent was manually disarmed while waiting for the Relay peers"
+        v = answers.get("vishal")
+        b = answers.get("biplov")
+        if v and b:
+            if v.get("sender_id") == b.get("sender_id"):
+                trail("RELAY BLOCK", "peer commands came from the same Telegram account")
+            elif v["answer"] != b["answer"]:
+                # Let a peer correct and repost; always compare the latest
+                # command from each verified sender.
+                pass
+            else:
+                parts = v["answer"].split("-")
+                if len(parts) != 3 or parts[spec["position"] - 1] != spec["fragment"].upper():
+                    return None, (
+                        "TASK_BLOCKED: both peers submitted the same sequence, but Revathi's fragment "
+                        "does not appear in the position specified by the private task"
+                    )
+                if remaining > 0:
+                    await asyncio.sleep(min(5.0, remaining))
+                    continue
+                return v["answer"], ""
 
+        if remaining > 0:
+            wait_for = min(5.0, remaining, max(0.1, deadline - time.time()))
+        else:
+            wait_for = min(5.0, max(0.1, deadline - time.time()))
         try:
-            await client.send_message(
-                status_entity,
-                f"Relay {slug}: waiting for Vishal and Biplov to post their numbered fragments. The /answer command will be submitted as soon as all three positions are collected.",
-            )
-        except Exception:
+            await asyncio.wait_for(_RELAY_CHANGED.wait(), timeout=wait_for)
+        except asyncio.TimeoutError:
             pass
 
-        while time.time() < float(deadline):
-            _RELAY_CHANGED.clear()
-            off_remaining = _refresh_agent_off_state()
-            if off_remaining > 0:
-                await asyncio.sleep(min(5.0, off_remaining))
-                continue
-            if not state.get("armed"):
-                return None, "TASK_BLOCKED: agent is manually disarmed"
-            pause_remaining = _refresh_pause_state()
-            if pause_remaining > 0:
-                await asyncio.sleep(min(5.0, pause_remaining))
-                continue
-
-            current = _RELAY_GROUP_FRAGMENTS.get(key, {})
-            if all(slot in current for slot in (1, 2, 3)):
-                members = {current[slot].get("member") for slot in (1, 2, 3)}
-                sender_ids = {current[slot].get("sender_id") for slot in (1, 2, 3)}
-                if members != {"revathi", "vishal", "biplov"}:
-                    return None, "TASK_BLOCKED: the three numbered fragments were not supplied by Revathi, Vishal and Biplov"
-                known_ids = {value for value in sender_ids if value is not None}
-                if len(known_ids) != 3:
-                    return None, "TASK_BLOCKED: the three fragment messages could not be verified as coming from three Telegram accounts"
-                if current[own_position]["fragment"] != own_fragment:
-                    return None, "TASK_BLOCKED: Revathi's fragment does not match the private task"
-                sequence = "-".join(current[slot]["fragment"] for slot in (1, 2, 3))
-                trail("RELAY READY", f"all three fragments collected for {slug}; submitting Revathi's /answer")
-                return sequence, ""
-
-            wait_for = min(5.0, max(0.1, float(deadline) - time.time()))
-            try:
-                await asyncio.wait_for(_RELAY_CHANGED.wait(), timeout=wait_for)
-            except asyncio.TimeoutError:
-                pass
-
-        return None, "TASK_BLOCKED: the two peer fragments did not arrive before the Relay deadline or task timeout"
-    finally:
-        if _ACTIVE_RELAY_FRAGMENT_SPEC is spec:
-            _ACTIVE_RELAY_FRAGMENT_SPEC = None
+    return None, "TASK_BLOCKED: Vishal and Biplov did not both submit their own /answer commands before the Relay deadline or task timeout"
 
 
 # ---------- logging / helpers ----------
@@ -1541,12 +1404,12 @@ async def on_message(event):
         # access is separately owner-approved through request_other_telegram_action.
         if chat_id is not None and chat_id != bid:
             return
-        # Tasks received during timed pause or temporary !agent_off remain
-        # queued and run when the corresponding timer expires.
+        # Tasks arriving during a timed pause stay queued and run after the
+        # automatic resume. A manually disarmed agent still ignores new tasks.
         _refresh_pause_state()
-        off_remaining = _refresh_agent_off_state()
-        if off_remaining > 0:
-            trail("BOT QUEUED", f"message received during temporary disarm ({int(off_remaining)}s remain)")
+        if not state.get("armed"):
+            trail("BOT IGNORE", "message received while manually disarmed")
+            return
         mid = getattr(msg, "id", None)
         raw = getattr(msg, "raw_text", "") or ""
         if _is_awake_task_notice(raw):
@@ -1600,27 +1463,19 @@ async def on_owner_command(event):
 
     if cmd in ("!agent_on", "!arm"):
         state["armed"] = True
-        state["agent_off_until"] = None
-        _persist_agent_off_until(None)
         remaining = _refresh_pause_state()
         if remaining:
-            await reply(f"Agent armed; its separate timed pause is still active for {int(remaining)} more seconds.")
+            await reply(f"Agent is armed; its timed pause is still active for {int(remaining)} more seconds.")
         else:
-            await reply("Agent armed immediately. Use !agent_off to temporarily disarm it for 5 minutes, or !pause for a 20-minute pause.")
-        trail("AGENT ARMED", "owner command; cleared temporary disarm")
+            await reply("Agent armed. It starts armed by default after every restart. Use !pause to pause for 20 minutes; it resumes automatically.")
+        trail("AGENT ARMED", "owner command")
     elif cmd in ("!agent_off", "!disarm"):
-        until = time.time() + AGENT_OFF_SECONDS
         state["armed"] = False
-        state["agent_off_until"] = until
-        _persist_agent_off_until(until)
         job = state.get("job")
         if job and not job.done():
             job.cancel()
-        arm_at = datetime.datetime.fromtimestamp(
-            until, datetime.timezone(datetime.timedelta(hours=5, minutes=30), "IST")
-        ).strftime("%I:%M:%S %p IST")
-        await reply(f"Agent temporarily disarmed. It will automatically arm again in 5 minutes at {arm_at}. Use !agent_on to arm it sooner.")
-        trail("AGENT OFF", "temporary five-minute disarm")
+        await reply("Agent manually disarmed. Use !agent_on to arm it again; a normal !pause resumes automatically after 20 minutes.")
+        trail("AGENT OFF", "owner command")
     elif cmd == "!stop":
         job = state.get("job")
         if job and not job.done():
@@ -1628,11 +1483,9 @@ async def on_owner_command(event):
             await reply("stopped")
             trail("OWNER STOP", "")
     elif cmd in ("!status", "!agent_status"):
-        off_remaining = _refresh_agent_off_state()
         remaining = _refresh_pause_state()
         await reply(
-            f"armed={state['armed']} agent_off_seconds_remaining={int(off_remaining)} "
-            f"paused={state['paused']} pause_seconds_remaining={int(remaining)} "
+            f"armed={state['armed']} paused={state['paused']} pause_seconds_remaining={int(remaining)} "
             f"busy={state['busy']} done={state['done']} current={state['current']} "
             f"P2_GROUP={P2_GROUP} P2_TEST_MODE={P2_TEST_MODE} ignore_next_task={state.get('ignore_next_task', False)}"
         )
@@ -1726,7 +1579,7 @@ BOT UI NAVIGATION: If a task says to open a question from Games before answering
 
 SUBMISSION: The controller automatically sends your final response to the bot once. Do not call send_to_bot just to submit the final answer, because that would duplicate the submission. You may use other relevant tools for necessary intermediate actions. When the task specifies an exact response format or command, return exactly that string (including its prefix, such as /test_agent HASH or /answer VALUE), replacing placeholders only with verified values. Do not add explanation around exact-format answers. For ordinary tasks, give a concise result.
 
-P2 GROUP: The controller handles Agent Relay tasks itself: it posts /open@BOT_USERNAME SLUG and only Revathi's numbered fragment, then collects the other two numbered fragments from Vishal and Biplov in the configured P2 group. As soon as all three numbered fragments are present and verified, it assembles the sequence in 1-2-3 order and posts only Revathi's exact /answer command. Never submit for Vishal or Biplov. P2_TEST_MODE=1 redirects all P2-directed sends to the owner's Saved Messages while continuing read-only monitoring of the configured P2 group. For other P2 messages, use request_other_telegram_action and wait for owner approval.
+P2 GROUP: The controller handles Agent Relay tasks itself: it posts /open@BOT_USERNAME SLUG and only Revathi's own numbered fragment, waits for Vishal and Biplov to submit their own /answer commands, verifies their matching 1st-2nd-3rd sequence, and then posts Revathi's /answer command. Never submit for Vishal or Biplov. P2_TEST_MODE=1 redirects all P2-directed sends to the owner's Saved Messages while continuing read-only monitoring of the configured P2 group. For other P2 messages, use request_other_telegram_action and wait for owner approval.
 
 SECURITY: Never expose API keys, tokens, login codes, passwords, or session files. Never read or modify secrets, .env, Telegram sessions, SSH keys, or credential stores. Do not bypass approvals or guards, do not disable the sandbox, and do not perform destructive, credential-related, or unrelated actions. Never use Saved Messages as a task destination except for the controller's built-in P2_TEST_MODE redirect.
 
@@ -2310,7 +2163,7 @@ async def run_task(msgs):
                 pass
             await asyncio.sleep(delay)
             if not await _wait_until_active():
-                trail("TASK BLOCKED", "agent is not active during task startup")
+                trail("TASK BLOCKED", "agent disarmed during the 2-minute task delay")
                 return
 
         task_dir = os.path.join(WORK, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
@@ -2326,16 +2179,6 @@ async def run_task(msgs):
         _GAME_FLOW["question_opened"] = False
         git_blob_spec = None
         relay_spec = _parse_relay_task(task_text)
-        if relay_spec is not None:
-            task_dates = [getattr(m, "date", None) for m in task_msgs]
-            task_dates = [d for d in task_dates if isinstance(d, datetime.datetime)]
-            if task_dates:
-                task_date = min(task_dates)
-                if task_date.tzinfo is None:
-                    task_date = task_date.replace(tzinfo=datetime.timezone.utc)
-                relay_spec["started_at"] = task_date.timestamp()
-            else:
-                relay_spec["started_at"] = time.time() - 30.0
         parse_error = ""
         try:
             git_blob_spec = _parse_git_blob_task(task_text)
@@ -2576,13 +2419,6 @@ async def _pause_expiry_watcher():
         await asyncio.sleep(min(15.0, max(1.0, remaining)) if remaining else 30.0)
 
 
-async def _agent_off_expiry_watcher():
-    """Automatically re-arm after !agent_off even when Telegram is idle."""
-    while True:
-        remaining = _refresh_agent_off_state()
-        await asyncio.sleep(min(5.0, max(1.0, remaining)) if remaining else 30.0)
-
-
 async def main():
     global me, bot_entity, status_entity, group_entity
     await client.start(phone=TG_PHONE)
@@ -2590,7 +2426,7 @@ async def main():
     # resolve bot
     bot_entity = await client.get_entity(BOT_USERNAME)
     # Resolve the configured P2 group so the narrowly-scoped Relay watcher can
-    # collect numbered fragments posted by Vishal and Biplov.
+    # observe the exact /answer commands posted by Vishal and Biplov.
     if P2_GROUP:
         group_entity, group_label = await _real_resolve(P2_GROUP)
         if group_entity is None:
@@ -2619,18 +2455,14 @@ async def main():
             status_label = "Saved Messages"
 
     print(f"Using status destination: {status_label} (ID {getattr(status_entity, 'id', '?')})")
-    off_remaining = _refresh_agent_off_state()
-    pause_remaining = _refresh_pause_state()
+    _refresh_pause_state()
     # Post a visible startup message with the actual startup arm/pause state.
-    if off_remaining:
-        startup_state = f"TEMPORARILY DISARMED (auto-arm in {int(off_remaining)}s)"
-    elif pause_remaining:
-        startup_state = f"ARMED, PAUSED ({int(pause_remaining)}s left)"
-    else:
-        startup_state = "ARMED"
+    startup_state = (
+        f"ARMED, PAUSED ({int(_refresh_pause_state())}s left)"
+        if state.get("paused") else "ARMED"
+    )
     startup_message = (
-        f"Agent connected: {startup_state}. Tasks start immediately. "
-        f"!agent_off auto-arms after 5 minutes; !pause lasts 20 minutes. "
+        f"Agent connected: {startup_state}. Use !pause for 20 minutes; "
         f"!manual_next skips a manually launched task. P2_TEST_MODE={P2_TEST_MODE}."
     )
     try:
@@ -2662,8 +2494,8 @@ async def main():
             )
     globals()["_resolve_chat"] = _real_resolve
     # Watch the bot's private conversation for tasks and the configured P2
-    # group only for numbered fragments from the two named Relay peers. The
-    # group handler never sends messages or acts for either peer.
+    # group only for exact /answer commands from Vishal and Biplov. The group
+    # handler never sends messages or acts for either peer.
     chats = [bot_entity]
     client.add_event_handler(on_owner_bot_interaction, events.NewMessage(chats=chats, outgoing=True))  # noqa
     client.add_event_handler(on_message, events.NewMessage(chats=chats))  # noqa
@@ -2677,16 +2509,15 @@ async def main():
     client.add_event_handler(on_owner_command, events.NewMessage(chats=[status_entity], outgoing=True))  # noqa
     client.add_event_handler(on_owner_response, events.NewMessage(chats=[status_entity], outgoing=True))  # noqa
     print(
-        "Agent connected. Tasks start immediately. Use !pause for a 20-minute pause "
-        "(automatically resumes); !agent_off temporarily disarms for 5 minutes "
-        "and then automatically re-arms. "
+        "Agent connected and ARMED by default. Use !pause for a 20-minute pause "
+        "(automatically resumes); !agent_off remains an optional manual disarm. "
         f"P2_GROUP={P2_GROUP}; P2_TEST_MODE={P2_TEST_MODE} (1 redirects P2 sends to Saved Messages). "
+        f"Non-awake tasks wait {TASK_DELAY_SECONDS}s. "
         f"Provider request timeout={LLM_REQUEST_TIMEOUT:g}s; max model turns={min(MAX_TURNS, LLM_MAX_TURNS)}. "
         "Use !manual_next before an inline callback click, plus !status and !trail for diagnostics."
     )
     asyncio.create_task(worker())
     asyncio.create_task(_pause_expiry_watcher())
-    asyncio.create_task(_agent_off_expiry_watcher())
 
     # Keep asyncio.run() alive so Telethon can continue receiving updates.
     # Without this await, main() returns immediately after startup, asyncio.run
